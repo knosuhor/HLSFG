@@ -15,22 +15,65 @@ Texture2D<float4> Interp : register(t2);
 Texture2D<float4> Ui : register(t3);
 RWTexture2D<float4> Dst : register(u0);
 cbuffer Params : register(b0) { uint W; uint H; float Cutoff; uint Mode; };
+
+// |present - hudless| at a clamped neighbour: the only signal available
+// without a tagged UI layer. Non-zero exactly where the host drew UI on
+// top of the hudless capture.
+float DeltaAt(int2 p, int2 lim)
+{
+    p = clamp(p, int2(0, 0), lim);
+    float3 d = abs(Hudless.Load(int3(p, 0)).rgb - Present.Load(int3(p, 0)).rgb);
+    return max(d.r, max(d.g, d.b));
+}
+
 [numthreads(16, 16, 1)]
 void CSMain(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= W || id.y >= H) return;
-    float3 hcol = Hudless.Load(int3(id.xy, 0)).rgb;
-    float3 pcol = Present.Load(int3(id.xy, 0)).rgb;
+    const int2 p = int2(id.x, id.y);
+    const int2 lim = int2(W - 1, H - 1);
+    float3 hcol = Hudless.Load(int3(p, 0)).rgb;
+    float3 pcol = Present.Load(int3(p, 0)).rgb;
     float3 d = abs(hcol - pcol);
     float delta = max(d.r, max(d.g, d.b));
-    float t = max(Cutoff, 0.0001);
+    // 0.008 ~= 2/255: anything below one 8-bit texel of difference is noise
+    // (dithering, the host's own hudless copy), not UI.
+    float t = max(Cutoff, 0.008);
     float mask;
-    float4 it = Interp.Load(int3(id.xy, 0));
-    if (Mode == 0)
+    float4 it = Interp.Load(int3(p, 0));
+
+    // UI coverage, max-dilated over one texel so a soft/partial delta on a UI
+    // edge cannot leave a half-masked ring that shimmers. Only the modes that
+    // act on the delta pay for the 9 taps.
+    float m = 0.0;
+    if (Mode == 0 || Mode == 5)
     {
-        // hudless delta: present - hudless is exactly the UI layer
-        mask = smoothstep(t, t * 2.0, delta);
-        Dst[id.xy] = float4(it.rgb + (pcol - hcol) * mask, it.a);
+        [unroll] for (int dy = -1; dy <= 1; ++dy)
+            [unroll] for (int dx = -1; dx <= 1; ++dx)
+                m = max(m, smoothstep(t, t * 2.0, DeltaAt(p + int2(dx, dy), lim)));
+    }
+
+    if (Mode == 5)
+    {
+        // "Detected UI" preview: the pixels the composite takes from the real
+        // frame, everything else black. This is the closest thing to a UI
+        // layer the D3D12 path can show - the host never delivers a UI
+        // Color+Alpha tag here, so the alpha itself does not exist; for an
+        // opaque element this is exactly its colour, for a translucent one it
+        // is the pixel the guide's blending formula would place over the
+        // hudless anyway.
+        Dst[p] = float4(pcol * m, 1.0);
+    }
+    else if (Mode == 0)
+    {
+        // hudless delta. (present - hudless) is NOT an additive UI layer:
+        // with the guide's blending formula it equals UI.rgb - A * hudless,
+        // so adding it to the interpolated frame leaves A * (interp -
+        // hudless) behind, i.e. the scene's motion difference inside the UI
+        // area. Alternating presented slots then strobe the HUD and the
+        // world bleeds through it. Where UI exists the pixel must come from
+        // the real frame instead: replace, never add.
+        Dst[p] = float4(lerp(it.rgb, pcol, m), it.a);
     }
     else if (Mode == 2)
     {
@@ -196,7 +239,11 @@ bool UiComposite::Init(ID3D12Device* device)
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    hd.NumDescriptors = 5; // 4 SRV + 1 UAV
+    // 4 SRV + 1 UAV per set, kSets sets rotating per dispatch: rewriting
+    // the descriptors of a set the GPU may still be executing would make
+    // the pass sample a different frame's textures (visible as an
+    // alternating duplicate), so each frame in flight gets its own set.
+    hd.NumDescriptors = 5 * kSets;
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     if (FAILED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&m_heap))))
     {
@@ -208,6 +255,14 @@ bool UiComposite::Init(ID3D12Device* device)
     MFG_LOG_INFO("ui: composite pass ready");
     return true;
 }
+ID3D12Resource* UiComposite::PrepareSource(
+    const D3D12_RESOURCE_DESC& interpDesc)
+{
+    if (!m_ready || !EnsureScratch(interpDesc))
+        return nullptr;
+    return m_scratch.Get();
+}
+
 bool UiComposite::EnsureScratch(const D3D12_RESOURCE_DESC& interpDesc)
 {
     if (m_scratch != nullptr && m_scratchW == interpDesc.Width &&
@@ -222,6 +277,9 @@ bool UiComposite::EnsureScratch(const D3D12_RESOURCE_DESC& interpDesc)
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
     D3D12_RESOURCE_DESC rd = interpDesc;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // The scratch is one image: the array slicing happens in the SRV and in
+    // the copy into the host's slice.
+    rd.DepthOrArraySize = 1;
     if (FAILED(m_device->CreateCommittedResource(&hp,
             D3D12_HEAP_FLAG_NONE, &rd,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
@@ -236,63 +294,78 @@ bool UiComposite::EnsureScratch(const D3D12_RESOURCE_DESC& interpDesc)
     }
     return true;
 }
-void UiComposite::Dispatch(ID3D12GraphicsCommandList* cmd,
+bool UiComposite::Dispatch(ID3D12GraphicsCommandList* cmd,
     ID3D12Resource* hudless, ID3D12Resource* present,
-    ID3D12Resource* interp, ID3D12Resource* ui, uint32_t width,
-    uint32_t height, float cutoff, uint32_t mode)
+    ID3D12Resource* src, ID3D12Resource* ui, uint32_t width,
+    uint32_t height, float cutoff, uint32_t mode,
+    D3D12_RESOURCE_STATES hudlessState, ID3D12Resource* dst,
+    uint32_t dstSlice)
 {
     if (!m_ready || cmd == nullptr || hudless == nullptr ||
-        present == nullptr || interp == nullptr || width == 0 ||
-        height == 0)
-        return;
-    // modes 2/3/4 read the UI texture (t3); other modes ignore it
-    if (ui == nullptr && mode >= 2)
-        return;
-    const D3D12_RESOURCE_DESC interpDesc = interp->GetDesc();
-    if (interpDesc.DepthOrArraySize != 1)
+        present == nullptr || src == nullptr || dst == nullptr ||
+        width == 0 || height == 0)
+        return false;
+    // modes 2..4 read the UI texture (t3); the others ignore it
+    if (ui == nullptr && mode >= 2 && mode <= 4)
+        return false;
+    const D3D12_RESOURCE_DESC dstDesc = dst->GetDesc();
+    if (dstSlice >= dstDesc.DepthOrArraySize)
     {
         if (!m_warned)
         {
             m_warned = true;
-            MFG_LOG_INFO("ui: interp array size %u, composite skipped",
-                (unsigned) interpDesc.DepthOrArraySize);
+            MFG_LOG_INFO("ui: slice %u outside the output array of %u, "
+                "composite skipped", dstSlice,
+                (unsigned) dstDesc.DepthOrArraySize);
         }
-        return;
+        return false;
     }
-    if (!EnsureScratch(interpDesc))
-        return;
 
-    // heap: [0] hudless [1] present [2] interp [3] ui [4] scratch UAV
+    // heap: [base+0] hudless [base+1] present [base+2] generated source
+    // [base+3] ui [base+4] output UAV, base rotating over kSets
     // (modes without a UI texture bind the hudless slot as a placeholder;
     // the shader does not read t3 in those modes)
     const auto cpu = m_heap->GetCPUDescriptorHandleForHeapStart();
     const auto gpu = m_heap->GetGPUDescriptorHandleForHeapStart();
-    ID3D12Resource* sr[4] = {hudless, present, interp,
+    const UINT base = (m_set++ % kSets) * 5u;
+    ID3D12Resource* sr[4] = {hudless, present, src,
         ui != nullptr ? ui : hudless};
     for (UINT i = 0; i < 4; ++i)
     {
         D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
         sv.Format = Concrete(sr[i]->GetDesc().Format);
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
         sv.Shader4ComponentMapping =
             D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        sv.Texture2D.MipLevels = 1;
         m_device->CreateShaderResourceView(sr[i], &sv,
-            {cpu.ptr + m_heapInc * i});
+            {cpu.ptr + m_heapInc * (base + i)});
     }
+    // The output is written straight from the dispatch: no scratch copy, so
+    // the host's texture is written exactly once per generated frame.
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
-    uv.Format = Concrete(interpDesc.Format);
-    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-    m_device->CreateUnorderedAccessView(m_scratch.Get(), nullptr, &uv,
-        {cpu.ptr + m_heapInc * 4});
+    uv.Format = Concrete(dstDesc.Format);
+    if (dstDesc.DepthOrArraySize > 1)
+    {
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        uv.Texture2DArray.FirstArraySlice = dstSlice;
+        uv.Texture2DArray.ArraySize = 1;
+        uv.Texture2DArray.MipSlice = 0;
+    }
+    else
+    {
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    }
+    m_device->CreateUnorderedAccessView(dst, nullptr, &uv,
+        {cpu.ptr + m_heapInc * (base + 4)});
 
     const D3D12_RESOURCE_STATES npsr =
         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     // The UI texture is assumed to arrive in NON_PIXEL_SHADER_RESOURCE
     // (like the backbuffer), so sampling needs no transition at all.
     const D3D12_RESOURCE_BARRIER pre[] = {
-        Trans(interp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, npsr),
-        Trans(hudless, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, npsr),
+        Trans(src, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, npsr),
+        Trans(hudless, hudlessState, npsr),
     };
     cmd->ResourceBarrier(2, pre);
 
@@ -302,29 +375,21 @@ void UiComposite::Dispatch(ID3D12GraphicsCommandList* cmd,
     cmd->SetDescriptorHeaps(1, heaps);
     cmd->SetComputeRootSignature(m_root.Get());
     cmd->SetComputeRoot32BitConstants(0, 4, &cb, 0);
-    cmd->SetComputeRootDescriptorTable(1, {gpu.ptr});
+    cmd->SetComputeRootDescriptorTable(1, {gpu.ptr + (uint64_t) m_heapInc * base});
     cmd->SetComputeRootDescriptorTable(2,
-        {gpu.ptr + (uint64_t) m_heapInc * 4});
+        {gpu.ptr + (uint64_t) m_heapInc * (base + 4)});
     cmd->SetPipelineState(m_pso.Get());
     cmd->Dispatch((width + 15) / 16, (height + 15) / 16, 1);
 
-    const D3D12_RESOURCE_BARRIER mid[] = {
-        Trans(interp, npsr, D3D12_RESOURCE_STATE_COPY_DEST),
-        Trans(m_scratch.Get(),
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_COPY_SOURCE),
-    };
-    cmd->ResourceBarrier(2, mid);
-    cmd->CopyResource(interp, m_scratch.Get());
+    // No copy back: the dispatch above wrote the host's texture directly, so
+    // it must only be handed back in the state the host expects, together with
+    // the sampled source and the hudless.
     const D3D12_RESOURCE_BARRIER post[] = {
-        Trans(interp, D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        Trans(m_scratch.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        Trans(hudless, npsr,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Trans(src, npsr, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        Trans(hudless, npsr, hudlessState),
     };
-    cmd->ResourceBarrier(3, post);
+    cmd->ResourceBarrier(2, post);
+    return true;
 }
 
 void UiComposite::Release()
@@ -336,6 +401,7 @@ void UiComposite::Release()
     m_device.Reset();
     m_ready = false;
     m_warned = false;
+    m_set = 0;
     m_scratchW = 0;
     m_scratchH = 0;
     m_scratchFmt = DXGI_FORMAT_UNKNOWN;

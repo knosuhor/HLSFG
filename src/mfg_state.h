@@ -24,6 +24,14 @@ struct Settings
     // actually delivers; live, ini InputPreview).
     std::atomic<int> inputPreview{ 0 };
     std::atomic<int> uiCutoff{ 2 };         // UI delta threshold, percent (0..10)
+    // Value reported as DLSSG.MultiFrameCountMax, i.e. the number of
+    // GENERATED frames per Evaluate (1 = 2x, 5 = 6x). Testing build, so the
+    // full ceiling is advertised and the multiplier is chosen in the FrameGen
+    // tab; 2x stays the most stable cadence and x3+ is still being measured.
+    // Lowering it also hides Streamline's Dynamic MFG, which changes the
+    // count every few frames (the graph now grows instead of rebuilding, but
+    // that path is the least tested).
+    std::atomic<int> reportedMaxFrames{ 5 };
 };
 
 extern Settings g_settings;

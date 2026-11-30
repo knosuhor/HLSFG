@@ -37,6 +37,38 @@ endif()
 # D3DReflect through d3dcompiler_47.dll loaded dynamically at runtime (the
 # probe tool links it directly instead).
 target_link_libraries(mfg-provider PRIVATE d3d12 dxgi)
+
+# Local deploy helper (never for CI): with -DMFG_DEPLOY_GAMES=ON every build
+# of the provider copies the dll into the game folders that act as test hosts,
+# so testing needs no manual step. Folders that are absent are skipped (a
+# clone without those games still builds) and a dll the game has mapped is
+# reported as a warning instead of failing the build - see
+# cmake/deploy_provider.cmake.
+option(MFG_DEPLOY_GAMES "Copy the built provider into the game test hosts" OFF)
+set(MFG_DEPLOY_DIRS
+    "C:/Users/knosu/Streamline_Sample/_bin/custom/MFG/dlssg"
+    "D:/SteamLibrary/steamapps/common/Cyberpunk 2077/bin/x64/custom/HLSFG/dlssg"
+    "D:/SteamLibrary/steamapps/common/CONTROL Resonant/custom/HLSFG/dlssg"
+    CACHE STRING "Provider folders (<host>/custom/<name>/dlssg) to deploy into")
+if(MFG_DEPLOY_GAMES AND MFG_DEPLOY_DIRS)
+    foreach(_dir IN LISTS MFG_DEPLOY_DIRS)
+        if(NOT EXISTS "${_dir}")
+            message(STATUS "MFG_DEPLOY_GAMES: skipping ${_dir} (not present)")
+            continue()
+        endif()
+        # One command per destination: a semicolon list inside -D would be
+        # split into extra arguments by the generated build command.
+        add_custom_command(TARGET mfg-provider POST_BUILD
+            COMMAND ${CMAKE_COMMAND}
+                -DSRC=$<TARGET_FILE:mfg-provider>
+                -DDST=${_dir}/nvngx_dlssg.dll
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/deploy_provider.cmake"
+            COMMENT "Deploying the provider into ${_dir}"
+            VERBATIM)
+        message(STATUS "MFG_DEPLOY_GAMES: deploying into ${_dir}")
+    endforeach()
+endif()
+
 # Developer tools (lsfg_probe etc). Off by default; CI builds only the dll.
 option(MFG_BUILD_TOOLS "Build developer tools" OFF)
 if(MFG_BUILD_TOOLS)

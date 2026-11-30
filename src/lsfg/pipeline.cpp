@@ -59,6 +59,30 @@ D3D12_GPU_VIRTUAL_ADDRESS Pipeline::CbGpu(uint32_t slot) const
     return m_cbUpload->GetGPUVirtualAddress() + kCbAlign * slot;
 }
 
+void Pipeline::SetPhaseCount(uint32_t count)
+{
+    if (m_cbMapped == nullptr || m_genCount == 0 || m_cbUpload == nullptr)
+        return;
+    if (count < 1)
+        count = 1;
+    if (count > m_genCount)
+        count = m_genCount;
+    if (count == m_activeGen)
+        return;
+    m_activeGen = count;
+    // Generated frame i sits at i/(n+1) between the two real frames; slots
+    // the group does not use keep the neutral 0.5 so a stale pass can never
+    // emit a frame at an unexpected time.
+    for (uint32_t i = 0; i < m_genCount; ++i)
+    {
+        ConstantBuffer* cb = reinterpret_cast<ConstantBuffer*>(
+            reinterpret_cast<uint8_t*>(m_cbMapped) + kCbAlign * i);
+        cb->timestamp = i < count
+            ? static_cast<float>(i + 1) / static_cast<float>(count + 1)
+            : 0.5f;
+    }
+}
+
 Pipeline::Tex* Pipeline::CreateTex(DXGI_FORMAT fmt, Extent ext, const char*)
 {
     D3D12_HEAP_PROPERTIES props{};
@@ -167,7 +191,8 @@ Pipeline::Set Pipeline::BuildSet(uint32_t id,
 
 // One compute dispatch. The UAV barrier between dispatches mirrors the
 // per-image GENERAL->GENERAL barriers around every lsfg-vk dispatch.
-void Pipeline::DispatchSet(ID3D12GraphicsCommandList* cmd, const Set& s)
+void Pipeline::DispatchSet(ID3D12GraphicsCommandList* cmd, const Set& s,
+        int uavTableOverride)
 {
     const ShaderMeta* m = m_bank->Get(s.id);
     if (m == nullptr)
@@ -187,9 +212,14 @@ void Pipeline::DispatchSet(ID3D12GraphicsCommandList* cmd, const Set& s)
             {m_heap->GetGPUDescriptorHandleForHeapStart().ptr +
              m_heapIncrement * s.heapStart});
     if (m->uavSlot >= 0)
+    {
+        const uint64_t uavSlot = uavTableOverride >= 0
+            ? static_cast<uint64_t>(uavTableOverride)
+            : static_cast<uint64_t>(s.heapStart + s.srvCount);
         cmd->SetComputeRootDescriptorTable(static_cast<UINT>(m->uavSlot),
             {m_heap->GetGPUDescriptorHandleForHeapStart().ptr +
-             m_heapIncrement * (s.heapStart + s.srvCount)});
+             m_heapIncrement * uavSlot});
+    }
     cmd->Dispatch(s.grpW, s.grpH, 1);
 }
 
@@ -278,6 +308,7 @@ bool Pipeline::Init(ID3D12Device* device, ShaderBank& bank,
     m_sourceExtent = sourceExtent;
     m_flowScale = flowScale;
     m_genCount = genCount;
+    m_activeGen = genCount;
     m_flowExtent = DivideExtent(sourceExtent, flowScale);
 
     if (genCount == 0 || flowScale == 0)
@@ -631,9 +662,9 @@ bool Pipeline::Init(ID3D12Device* device, ShaderBank& bank,
         }
 
         // generate: 256. The pair order alternates per parity so the
-        // shader always sees s0 = older, s1 = newest (lsfg-vk v2);
-        // the UAV slot is rewritten to the OutputInterpolated slice
-        // on every evaluate.
+        // shader always sees s0 = older, s1 = newest (lsfg-vk v2). The UAV
+        // side is a ring slot per dispatch (kExtUavSlots), written by
+        // RecordGraph.
         {
             const Extent grp = AddShiftExtent(m_sourceExtent, 15, 4);
             // s0 = older (slot 1-p), s1 = newest (slot p) at parity p,
@@ -644,11 +675,15 @@ bool Pipeline::Init(ID3D12Device* device, ShaderBank& bank,
                     m_source[p], pass.gamma1[6].image,
                     pass.delta1[2].image0, pass.delta1[2].image1};
                 pass.gen[p].set = BuildSet(256, srvs, {m_black}, cb, grp);
-                pass.gen[p].uavSlot = pass.gen[p].set.heapStart +
-                    pass.gen[p].set.srvCount;
             }
         }
     }
+
+    // one UAV descriptor per generated frame per frame in flight, so a
+    // rewritten slot is never referenced by a dispatch already recorded
+    // (see kExtUavSlots)
+    for (uint32_t slot = 0; slot < kExtUavSlots; ++slot)
+        m_extUav[slot] = AllocSlots(1, "interp uav");
 
     CommitHeap();
     if (m_heap == nullptr)
@@ -707,7 +742,8 @@ void Pipeline::RecordPrepassOnly(ID3D12GraphicsCommandList* cmd, uint64_t fidx, 
         DispatchSet(cmd, ms);
 }
 void Pipeline::RecordGraph(ID3D12GraphicsCommandList* cmd, uint64_t fidx,
-        ID3D12Resource* interp, uint32_t interpSlices)
+        ID3D12Resource* interp, uint32_t interpArraySize, bool prepass,
+        int passOnly, uint32_t sliceBase)
 {
     if (m_heap == nullptr || interp == nullptr)
         return;
@@ -718,36 +754,52 @@ void Pipeline::RecordGraph(ID3D12GraphicsCommandList* cmd, uint64_t fidx,
     const uint32_t parity = static_cast<uint32_t>(fidx & 1);
 
     // --- prepass on the flow pyramid ---
-    // prepass always mips the NEWEST frame (slot fidx&1), as in lsfg-vk v2
-    DispatchSet(cmd, (parity == 0) ? m_mipEven : m_mipOdd);
-    for (int lvl = 6; lvl >= 0; --lvl)
+    // The pyramid and the alpha/beta temporals describe the frame PAIR, so
+    // they run once per group: a per-slot multi-frame group whose first call
+    // already recorded them passes prepass = false.
+    if (prepass)
     {
-        const AlphaCh& a = m_alpha[lvl];
-        DispatchSet(cmd, a.set0);
-        DispatchSet(cmd, a.set1);
-        DispatchSet(cmd, a.set2);
-        const Alpha1Ch& a1 = m_alpha1[lvl];
-        DispatchSet(cmd, a1.sets[static_cast<uint32_t>(fidx) % a1.temporal]);
+        // prepass always mips the NEWEST frame (slot fidx&1), as in lsfg-vk v2
+        DispatchSet(cmd, (parity == 0) ? m_mipEven : m_mipOdd);
+        for (int lvl = 6; lvl >= 0; --lvl)
+        {
+            const AlphaCh& a = m_alpha[lvl];
+            DispatchSet(cmd, a.set0);
+            DispatchSet(cmd, a.set1);
+            DispatchSet(cmd, a.set2);
+            const Alpha1Ch& a1 = m_alpha1[lvl];
+            DispatchSet(cmd, a1.sets[static_cast<uint32_t>(fidx) % a1.temporal]);
+        }
+        DispatchSet(cmd, m_beta0.sets[static_cast<uint32_t>(fidx) % 3]);
+        for (uint32_t k = 0; k < 4; ++k)
+            DispatchSet(cmd, m_beta1.sets[k]);
     }
-    DispatchSet(cmd, m_beta0.sets[static_cast<uint32_t>(fidx) % 3]);
-    for (uint32_t k = 0; k < 4; ++k)
-        DispatchSet(cmd, m_beta1.sets[k]);
 
     // --- one command sequence per generated frame ---
     DXGI_FORMAT interpFmt = DXGI_FORMAT_R8G8B8A8_UNORM;
-    uint32_t slices = interpSlices ? interpSlices : 1;
+    uint32_t arraySize = interpArraySize ? interpArraySize : 1;
     {
         const D3D12_RESOURCE_DESC rd = interp->GetDesc();
         if (rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
         {
             interpFmt = rd.Format;
             if (rd.DepthOrArraySize > 0 &&
-                slices > static_cast<uint32_t>(rd.DepthOrArraySize))
-                slices = static_cast<uint32_t>(rd.DepthOrArraySize);
+                arraySize > static_cast<uint32_t>(rd.DepthOrArraySize))
+                arraySize = static_cast<uint32_t>(rd.DepthOrArraySize);
         }
     }
 
-    for (uint32_t i = 0; i < m_genCount; ++i)
+    const bool single = passOnly >= 0;
+    const uint32_t first = single ? static_cast<uint32_t>(passOnly) : 0u;
+    const uint32_t last = single
+        ? static_cast<uint32_t>(passOnly)
+        : (m_activeGen == 0 ? 0u : m_activeGen - 1);
+    if (first >= m_passes.size())
+        return;
+    if (last >= m_passes.size())
+        return;
+
+    for (uint32_t i = first; i <= last; ++i)
     {
         const PassCh& pass = m_passes[i];
         for (uint32_t j = 0; j < kMipCount; ++j)
@@ -766,10 +818,20 @@ void Pipeline::RecordGraph(ID3D12GraphicsCommandList* cmd, uint64_t fidx,
             for (uint32_t s = 0; s < 8; ++s)
                 DispatchSet(cmd, pass.delta1[k].sets[s]);
         }
-        // generate: UAV points at OutputInterpolated slice i
+        // generate: UAV points at this call's OutputInterpolated. Every
+        // dispatch takes its own descriptor slot: rewriting one slot for
+        // the next generated frame would make this dispatch write through
+        // the newer view as well (the descriptor is read at execution, not
+        // at record time), collapsing multi-frame output to the last slice.
+        // The host hands over one ARRAY of generated targets; a per-slot call
+        // writes only the slice its MultiFrameIndex names (sliceBase), while a
+        // single call for the whole group walks every slice.
         const PassCh::GenSet& g = pass.gen[parity];
-        WriteExternalUav(g.uavSlot, interp, interpFmt, i % slices);
-        DispatchSet(cmd, g.set);
+        const uint32_t uavSlot =
+            m_extUav[m_extUavCursor++ % kExtUavSlots];
+        WriteExternalUav(uavSlot, interp, interpFmt,
+            single ? (sliceBase % arraySize) : (i % arraySize));
+        DispatchSet(cmd, g.set, static_cast<int>(uavSlot));
     }
 }
 // tools-only: transient texture access for offline inspection

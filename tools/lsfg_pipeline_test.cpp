@@ -1205,8 +1205,20 @@ int main(int argc, char** argv)
     RampField(out2, W, H, "rampfield out2 vs A");
     std::printf("-- offsets out2 --\n");
     SampleOffsets(out2, W, H);
-    DumpFlowStats(gpu, &pipe);
-    PrepassAndMipCheck(gpu, pipe);
+    // The flow dump re-reads every transient and is the one part of this tool
+    // that has crashed on its own (it did, mid-list, in a 512x512 run). With
+    // gen > 1 the per-slice phase measurement at the end is what matters, so
+    // the dump stays out of the way and cannot stop the run before it.
+    if (gen <= 1)
+    {
+        DumpFlowStats(gpu, &pipe);
+        PrepassAndMipCheck(gpu, pipe);
+    }
+    else
+    {
+        std::printf("\n(flow dump + prepass check skipped for gen=%u: the "
+            "per-slice phase measurement follows)\n", gen);
+    }
 
     // --- round 3: translated pair (A, A+8), expect mid = A shifted by 4 ---
     {
@@ -1321,6 +1333,86 @@ int main(int argc, char** argv)
         }
         CenterShift(out, W, H, k, s);
     }
+
+    // --- multi frame phases: one call, gen slices, one pair ---
+    // With gen > 1 the graph fills slice i every call; generated slice i must
+    // sit at (i+1)/(gen+1) between the two real frames. Only distinct slices
+    // at the expected displacement prove the timestamp reaches the shaders -
+    // if every slice collapses onto the same position, the refine chain runs
+    // "one interpolated frame" regardless of what the constant buffer says,
+    // and a host asking for more slots will judder (duplicates).
+    if (gen > 1)
+    {
+        // A single call after a content jump measures the graph's transient,
+        // not its steady state: the temporal channels (alpha1/beta0/gamma)
+        // need a few frames of the same motion, exactly as the sustained round
+        // above showed (+25 px on the first frame, -0.7 px from the second on).
+        // So: warm up with a steady 16 px/frame pan and measure the last call.
+        constexpr uint32_t kStep = 16;   // pixels between the two real frames
+        constexpr uint32_t kWarm = 8;    // frames of steady motion first
+        constexpr uint32_t kBase = 40;   // frame counter base (any value)
+        std::printf("\n=== multi frame phases (gen=%u, steady motion) ===\n", gen);
+
+        uint32_t sPrev = 0;
+        for (uint32_t w = 0; w < kWarm; ++w)
+        {
+            const uint32_t s = 32 + kStep * w;
+            const uint32_t k = kBase + w;
+            ID3D12GraphicsCommandList* list = gpu.NewList();
+            if (list == nullptr)
+                return 1;
+            const std::vector<uint8_t> pat =
+                ShiftPatternX(patA, W, H, (int) s);
+            ID3D12Resource* tex =
+                CreateTexFromPixels(dev, list, pat, W, H, srcFmt);
+            if (tex == nullptr)
+                return 1;
+            ID3D12Resource* slot = pipe.Source(k & 1u);
+            const D3D12_RESOURCE_BARRIER pre = Trans(slot,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_DEST);
+            list->ResourceBarrier(1, &pre);
+            list->CopyResource(slot, tex);
+            const D3D12_RESOURCE_BARRIER post = Trans(slot,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list->ResourceBarrier(1, &post);
+            pipe.RecordGraph(list, k, interp, gen);
+            if (!gpu.Exec(list))
+                return 1;
+            list->Release();
+            tex->Release();
+            sPrev = s;
+        }
+
+        // Reference is the OLDER real frame of the last pair: each slice must
+        // land at (i+1)/(gen+1) of the 16 px pan measured from it, so the
+        // displacement stays inside the search window.
+        const std::vector<uint8_t> older =
+            ShiftPatternX(patA, W, H, (int) sPrev - (int) kStep);
+        std::printf("  (pan %u px/frame, %u warm-up frames, reference = the "
+            "older real frame)\n", kStep, kWarm);
+
+        for (uint32_t i = 0; i < gen; ++i)
+        {
+            const std::vector<uint8_t> out =
+                ReadSlice(gpu, interp, i, W, H, srcFmt);
+            if (out.empty())
+            {
+                std::fprintf(stderr, "slice %u readback empty\n", i);
+                return 1;
+            }
+            const double expected =
+                (double) kStep * (double) (i + 1) / (double) (gen + 1);
+            char label[80] = {};
+            std::snprintf(label, sizeof(label),
+                "slice %u/%u expect +%.1f px", i, gen, expected);
+            // Reference is the OLDER real frame: the slice displacement is
+            // measured from it, so it stays inside the search window.
+            BestShift(older, out, W, H, label);
+        }
+    }
+
     std::printf("\ndevice removed reason: 0x%08x\n",
         (unsigned) dev->GetDeviceRemovedReason());
     if (iq != nullptr)

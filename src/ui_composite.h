@@ -35,18 +35,38 @@ class UiComposite
     bool Init(ID3D12Device* device);
     bool Ready() const { return m_ready; }
 
+    // A texture of the generated frame's size/format, owned by this pass and
+    // used as the graph's GENERATE target when the composition runs: the host's
+    // texture is then written exactly once per generated frame, by the
+    // composition itself (UAV), instead of being written by the graph and then
+    // copied over. That second full-frame write per slot is what made the
+    // pacer occasionally read a slot after the next one had overwritten it:
+    // duplicated frames, seen as judder that disappeared with UI
+    // recomposition off.
+    ID3D12Resource* PrepareSource(const D3D12_RESOURCE_DESC& interpDesc);
+
     // hudless: current HUDLess frame (modes 0/3) or previous
     //   backbuffer (mode 1) in UAV state on entry (pipeline ring).
     // present: current backbuffer with UI, assumed
     //   NON_PIXEL_SHADER_RESOURCE on entry and exit.
-    // interp: OutputInterpolated, UNORDERED_ACCESS on entry and exit.
+    // src: the graph's generated frame, UNORDERED_ACCESS on entry, sampled
+    //   here and left UNORDERED_ACCESS.
+    // dst: the host's OutputInterpolated; written as UAV at dstSlice and left
+    //   UNORDERED_ACCESS. This is the only writer of that resource.
     // ui: the UI texture (modes 2/3/4), assumed
     //   NON_PIXEL_SHADER_RESOURCE on entry and exit; unused otherwise.
     // Cutoff: percent-scale threshold, e.g. 0.02 for the default 2%.
-    void Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hudless,
-        ID3D12Resource* present, ID3D12Resource* interp,
+    // hudlessState is the resource state `hudless` arrives in: UNORDERED_ACCESS
+    // for the ring slot in the normal pipeline, COPY_DEST for the raw tagged
+    // capture (the input-preview path reads it straight from the host).
+    // Returns true only when the dispatch was recorded into dst; a false
+    // return means the caller still owns the write of that slot.
+    bool Dispatch(ID3D12GraphicsCommandList* cmd, ID3D12Resource* hudless,
+        ID3D12Resource* present, ID3D12Resource* src,
         ID3D12Resource* ui, uint32_t width, uint32_t height,
-        float cutoff, uint32_t mode);
+        float cutoff, uint32_t mode,
+        D3D12_RESOURCE_STATES hudlessState,
+        ID3D12Resource* dst, uint32_t dstSlice = 0);
 
     void Release();
 
@@ -58,6 +78,17 @@ class UiComposite
     Microsoft::WRL::ComPtr<ID3D12PipelineState> m_pso;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> m_heap;
     Microsoft::WRL::ComPtr<ID3D12Resource> m_scratch;
+    // Descriptor sets rotate per dispatch so a set still referenced by an
+    // in-flight command list is never rewritten (same reason OptiScaler's
+    // HudCopy keeps HudCopy_NUM_OF_HEAPS heaps). A descriptor is read at
+    // EXECUTION, not at record time, and this pass is used once per GENERATED
+    // FRAME: at x3 that is 2 dispatches per group, so kSets = 3 rewrote a set
+    // after 1.5 groups (~78 ms at a 52 ms group) - inside the host's frames in
+    // flight once the GPU backed up, which is what makes the corruption appear
+    // late in a session and only at multipliers above x2 (measured 2026-11-30,
+    // see AGENTS). Keep this at least as deep as the host can queue.
+    static constexpr UINT kSets = 16;
+    UINT m_set = 0;
     UINT m_heapInc = 0;
     uint64_t m_scratchW = 0;
     uint64_t m_scratchH = 0;

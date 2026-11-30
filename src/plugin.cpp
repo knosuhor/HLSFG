@@ -18,30 +18,68 @@ void Draw(void* /*userData*/)
     const OptiPluginApi* api = g_api;
     OptiPlugin* plugin = g_plugin;
 
-    api->Section("Options");
-    api->TextDisabled("The FG multiplier lives in the FrameGen tab; with a replacement "
-                      "active OptiScaler overrides whatever a provider reports.");
+    // Settings are persisted the moment a control changes. The old
+    // ItemDeactivatedAfterEdit() gate only fires for text/slider edits: a
+    // checkbox or combo never triggered it, so those toggles looked saved in
+    // the panel and silently reverted on the next launch (measured: the
+    // temporal mask came back checked after being switched off).
+    auto persist = [&]() {
+        api->SetInt(plugin, "Multiplier", mfg::g_settings.multiplier.load());
+        api->SetInt(plugin, "Flow", mfg::g_settings.lsFlow.load());
+        api->SetBool(plugin, "FileLog", mfg::g_settings.fileLog.load());
+        api->SetBool(plugin, "UiComposite", mfg::g_settings.uiComposite.load());
+        api->SetBool(plugin, "TemporalUi", mfg::g_settings.temporalUi.load());
+        // InputPreview is intentionally not written: it is session only.
+        // UiCutoff stays internal (tunable via the ini key only, default 2).
+        api->SaveSettings(plugin);
+        if (OPTI_API_HAS(api, Log))
+            api->Log(plugin, OptiLog_Info, "HLSFG provider settings saved");
+    };
 
-    int flow = mfg::g_settings.lsFlow.load();
-    if (api->SliderInt("Flow scale##mfg", &flow, 1, 4, "1/%d"))
-        mfg::g_settings.lsFlow.store(flow);
-    api->ItemTooltip("LSFG optical flow resolution divisor (lower = higher quality, "
-                     "higher = faster). OptiScaler has no counterpart for this option; "
-                     "it is specific to the LSFG backend. When never changed here it "
-                     "tracks the FrameGen multiplier (2x = 1/2, 4x = 1/4). "
-                     "Applies after a game restart.");
+    api->Section("Options");
+    api->TextDisabled("The FG multiplier lives in the FrameGen tab. 2x is the default and the "
+                      "only cadence that stays anchored; x3-x6 exists behind the ini key "
+                      "ReportedMaxFrames (1..5) and Dynamic MFG needs it too.");
+
+    // Same unit Lossless Scaling uses for its own slider: the flow pyramid is
+    // built at this fraction of the rendered resolution.
+    const char* flowModes[] = { "100% (1/1)", "50% (1/2)", "33% (1/3)",
+                                "25% (1/4)" };
+    bool flowDisabled[] = { false, false, false, false };
+    int flowSel = mfg::g_settings.lsFlow.load() - 1;
+    if (flowSel < 0 || flowSel > 3)
+        flowSel = 1;
+    if (api->Combo("Flow scale##mfg", &flowSel, flowModes, 4, flowDisabled))
+    {
+        mfg::g_settings.lsFlow.store(flowSel + 1);
+        persist();
+    }
+    api->ItemTooltip("Resolution of the optical flow pyramid the LSFG graph runs on, as a "
+                     "fraction of the frame. 100% = best motion detail and the most "
+                     "expensive, 50% = the balanced default, 25% = cheapest and the least "
+                     "stable on thin structures. It is the only quality knob specific to the "
+                     "LSFG backend (OptiScaler has no counterpart). Applies immediately: the "
+                     "graph is rebuilt on the next frame, which costs one duplicated frame.");
 
     bool uiComposite = mfg::g_settings.uiComposite.load();
     if (api->Checkbox("UI recomposition (hudless)##mfg", &uiComposite))
+    {
         mfg::g_settings.uiComposite.store(uiComposite);
-    api->ItemTooltip("With a HUD-less capture available (Advanced -> disable hudless off), "
-                     "UI is detected from (backbuffer - hudless) of the current frame and "
-                     "layered onto the generated frames, so HUD and menus stay sharp. "
-                     "Without a HUDLess resource the pass stays inactive.");
+        persist();
+    }
+    api->ItemTooltip("On: the HUD-less capture feeds the graph and UI pixels are taken from "
+                     "the real frame, so the HUD stays sharp instead of being interpolated "
+                     "with the world. Off: no UI input is consumed at all and the presented "
+                     "frame is interpolated (HUD included, slightly warped in motion) - the "
+                     "same pipeline as Advanced -> DisableHudless, so either switch does the "
+                     "job. Requires a HUDLess tag; without one the pass stays inactive.");
 
     bool temporalUi = mfg::g_settings.temporalUi.load();
     if (api->Checkbox("Temporal UI mask (experimental)##mfg", &temporalUi))
+    {
         mfg::g_settings.temporalUi.store(temporalUi);
+        persist();
+    }
     api->ItemTooltip("Applies only when no HUDLess capture is tagged: pixels that did "
                      "not change between real frames are taken sharp from the current "
                      "frame instead of being interpolated. The per-pixel threshold has "
@@ -50,38 +88,27 @@ void Draw(void* /*userData*/)
                      "during camera motion).");
 
     api->Section("Input inspection");
-    const char* previewModes[] = { "Off", "HUDLess", "UI Alpha", "UI Color and Alpha" };
-    bool previewDisabled[] = { false, false, false, false };
+    const char* previewModes[] = { "Off", "HUDLess", "Detected UI" };
+    bool previewDisabled[] = { false, false, false };
     int previewSel = mfg::g_settings.inputPreview.load();
-    if (previewSel < 0 || previewSel > 3)
+    if (previewSel < 0 || previewSel > 2)
         previewSel = 0;
-    if (api->Combo("Input preview##mfg", &previewSel, previewModes, 4, previewDisabled))
+    if (api->Combo("Input preview##mfg", &previewSel, previewModes, 3, previewDisabled))
         mfg::g_settings.inputPreview.store(previewSel);
-    api->ItemTooltip("Writes the selected raw input to both frame generation outputs, "
-                     "bypassing LSFG entirely: the on-screen picture becomes the input "
-                     "exactly as the host delivers it, every frame. HUDLess shows the "
-                     "tagged HUDLessColor; UI Alpha and UI Color and Alpha show the "
-                     "DLSSG.UIAlpha / DLSSG.UI tags when the host provides them "
-                     "(OptiScaler currently forwards these only on its Vulkan path; "
-                     "on D3D12 they are usually absent and the normal pipeline runs). "
+    api->ItemTooltip("Writes the selected diagnostic to both frame generation outputs, "
+                     "bypassing LSFG entirely, every frame - session only, never saved. "
+                     "HUDLess: the tagged capture exactly as the host delivers it (no HUD "
+                     "if the game tags it properly). Detected UI: the pixels the composite "
+                     "takes from the real frame, everything else black - the UI layer as far "
+                     "as this host lets us recover it (the D3D12 path never receives a UI "
+                     "Color+Alpha tag, so there is no real alpha). Needs a HUDLess tag. "
                      "Applies instantly.");
 
     bool fileLog = mfg::g_settings.fileLog.load();
     if (api->Checkbox("Write hlsfg.log##mfg", &fileLog))
-        mfg::g_settings.fileLog.store(fileLog);
-
-    if (api->ItemDeactivatedAfterEdit())
     {
-        api->SetInt(plugin, "Multiplier", mfg::g_settings.multiplier.load());
-        api->SetInt(plugin, "Flow", mfg::g_settings.lsFlow.load());
-        api->SetBool(plugin, "FileLog", mfg::g_settings.fileLog.load());
-        api->SetBool(plugin, "UiComposite", mfg::g_settings.uiComposite.load());
-        api->SetBool(plugin, "TemporalUi", mfg::g_settings.temporalUi.load());
-        api->SetInt(plugin, "InputPreview", mfg::g_settings.inputPreview.load());
-        // UiCutoff stays internal (tunable via the ini key only, default 2).
-        api->SaveSettings(plugin);
-        if (OPTI_API_HAS(api, Log))
-            api->Log(plugin, OptiLog_Info, "HLSFG provider settings saved");
+        mfg::g_settings.fileLog.store(fileLog);
+        persist();
     }
 }
 } // namespace
@@ -111,8 +138,17 @@ extern "C" __declspec(dllexport) bool OptiPluginInit(const OptiPluginApi* api, O
     mfg::g_settings.fileLog.store(api->GetBool(plugin, "FileLog", true));
     mfg::g_settings.uiComposite.store(api->GetBool(plugin, "UiComposite", true));
     mfg::g_settings.temporalUi.store(api->GetBool(plugin, "TemporalUi", false));
-    mfg::g_settings.inputPreview.store(api->GetInt(plugin, "InputPreview", 0));
+    // The input preview is a live diagnostic, not a setting: a persisted
+    // value silently replaces the whole picture on the next launch (measured:
+    // an old InputPreview=3 showed the raw hudless everywhere, which reads as
+    // "frame generation broke"). It always starts off and is never saved.
+    mfg::g_settings.inputPreview.store(0);
     mfg::g_settings.uiCutoff.store(api->GetInt(plugin, "UiCutoff", 2));
+    // ReportedMaxFrames caps what DLSSG.MultiFrameCountMax advertises (1 = 2x,
+    // 5 = 6x). Still a testing build, so the ceiling is the full 5: pick the
+    // multiplier in the FrameGen tab.
+    mfg::g_settings.reportedMaxFrames.store(
+        api->GetInt(plugin, "ReportedMaxFrames", 5));
 
     api->RegisterTab(plugin, "HLSFG", "HUD-less FG: LSFG shaders below the GUI, UI recomposed from the hudless delta", Draw,
                      nullptr);

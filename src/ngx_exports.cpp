@@ -33,6 +33,11 @@ typedef void (NVSDK_CONV* PFN_NVSDK_NGX_ProgressCallback)(float InCurrentProgres
 
 namespace
 {
+// Hard ceiling for DLSSG.MultiFrameCountMax (6x presented). LSFG's graph
+// builds one full refine chain per generated frame, so this is a memory and
+// GPU-time limit, not a contract one.
+constexpr int kMaxGeneratedFrames = 5;
+
 struct MfgFeature
 {
     NVSDK_NGX_Handle handle {};
@@ -43,6 +48,9 @@ std::vector<std::unique_ptr<MfgFeature>> g_features;
 uint32_t g_nextId = 1;
 
 // Set once, at first use; exported surface and plugin enter here.
+// Logged once when a non-default MultiFrameCountMax is reported.
+bool g_reportedMaxLogged = false;
+
 void InitLogging()
 {
     static bool initialised = false;
@@ -51,8 +59,9 @@ void InitLogging()
     initialised = true;
 
     mfg::log::InitFromAddress(reinterpret_cast<const void*>(&InitLogging));
-    MFG_LOG_INFO("HLSFG provider loaded (lsfg), multiplier=%d",
-                 mfg::g_settings.multiplier.load());
+    MFG_LOG_INFO("HLSFG provider loaded (lsfg), flow=1/%d, 1 generated frame "
+                 "per evaluate (2x)",
+                 mfg::g_settings.lsFlow.load());
 }
 
 MfgFeature* FindFeature(const NVSDK_NGX_Handle* handle)
@@ -72,9 +81,29 @@ void Populate(NVSDK_NGX_Parameter* parameters)
     // (proxies/Nvngx_DllProxy.cpp, QueryReportedParameters):
     //   DLSSG.MultiFrameCountMax > 0  -> getMaxFakeFramesCount()
     //   FrameGeneration.Available      -> reportedAvailable (0 falls back!)
-    const int multiplier = mfg::g_settings.multiplier.load();
-    parameters->Set("DLSSG.MultiFrameCountMax", multiplier);
+    //
+    // MultiFrameCountMax is the number of GENERATED frames per real frame
+    // (1 = 2x presented, 5 = 6x). Two shapes carry them: one call per group
+    // handing over an OutputInterpolated array, or N calls with
+    // MultiFrameIndex 1..N and one 2D target each (the shape measured on
+    // both hosts once the scalar getter is used). The backend fills both,
+    // generating slot i at phase i/(N+1). The ini key ReportedMaxFrames caps
+    // what is advertised, so a host that reacts badly to a high value can be
+    // constrained without a rebuild.
+    int reported = mfg::g_settings.reportedMaxFrames.load();
+    if (reported < 1)
+        reported = 1;
+    if (reported > kMaxGeneratedFrames)
+        reported = kMaxGeneratedFrames;
+    parameters->Set("DLSSG.MultiFrameCountMax", reported);
     parameters->Set("FrameGeneration.Available", 1);
+    if (!g_reportedMaxLogged)
+    {
+        g_reportedMaxLogged = true;
+        MFG_LOG_INFO("provider reports MultiFrameCountMax=%d (%dx presented); "
+            "per-slot multi frame is generated at i/(N+1) per call",
+            reported, reported + 1);
+    }
 
     // Not reported: no DispatchFlags support, so OptiScaler keeps DLSSG.ShowDebug
     // and DLSSG.DispatchFlags on its own defaults.

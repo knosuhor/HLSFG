@@ -82,14 +82,22 @@ class Pipeline
     void RecordPrepassOnly(ID3D12GraphicsCommandList* cmd, uint64_t fidx,
         bool dispatch = true);
 
-    // Burst evaluation for real-frame index fidx (0-based, one per group).
+    // Evaluation for real-frame index fidx (0-based, one per group).
     // The pair being interpolated is (F_{fidx-1}, F_fidx): the backend
     // must copy the incoming HUDLess frame into Source(fidx & 1) (and
     // leave both source slots in UAV state) before calling this. interp
-    // is the external OutputInterpolated (UAV state), one slice per
-    // generated frame.
+    // is the external OutputInterpolated (UAV state). Two host shapes exist
+    // and both hand over an ARRAY of m_genCount slices (measured: depth = N):
+    //   - all passes in one call: passOnly = -1 writes slices 0..N-1;
+    //   - one call per generated frame (DLSSG.MultiFrameIndex 1..N):
+    //     passOnly = index-1 writes only sliceBase = index-1.
+    //
+    // prepass == false skips the pyramid/alpha/beta stages, which are per
+    // group and already recorded by the first call of the group.
     void RecordGraph(ID3D12GraphicsCommandList* cmd, uint64_t fidx,
-                      ID3D12Resource* interp, uint32_t interpSlices);
+                      ID3D12Resource* interp, uint32_t interpArraySize,
+                      bool prepass = true, int passOnly = -1,
+                      uint32_t sliceBase = 0);
 
     // ring slot holding the real frame of the given parity (UAV state);
     // the backend copies each HUDLess frame into Source(fidx & 1).
@@ -99,6 +107,13 @@ class Pipeline
     }
 
     uint32_t GenCount() const { return m_genCount; }
+
+    // How many generated frames this group actually asks for (1..GenCount).
+    // The graph is built for the largest count seen (grow-only): rebuilding
+    // frees resources a frame still in flight may reference, and dynamic MFG
+    // changes the count continuously. The per-frame phases are rewritten to
+    // i/(n+1) in the constant buffer instead, which is CPU mapped.
+    void SetPhaseCount(uint32_t count);
     Extent SourceExtent() const { return m_sourceExtent; }
 
     // GPU address of the constant slot (pass i, or prepass = genCount).
@@ -194,7 +209,7 @@ class Pipeline
         std::array<Delta0Ch, 3> delta0;   // levels 4..6 (j-4)
         std::array<Delta1Ch, 3> delta1;
         // generate: UAV slot rewritten per evaluate (OutputInterpolated)
-        struct GenSet { Set set; uint32_t uavSlot = 0; };
+        struct GenSet { Set set; };
         std::array<GenSet, 2> gen;     // fidx parity (identical bindings)
     };
 
@@ -209,8 +224,11 @@ class Pipeline
                  const std::vector<Tex*>& uavs, int cbSlot, Extent grp);
     void CommitHeap();                // create heap + flush pending writes
 
-    // records one compute dispatch with proper UAV barrier and root setup
-    void DispatchSet(ID3D12GraphicsCommandList* cmd, const Set& s);
+    // records one compute dispatch with proper UAV barrier and root setup.
+    // uavTableOverride >= 0 replaces the set's own UAV range (used by the
+    // generate pass, whose target is rewritten on every evaluate).
+    void DispatchSet(ID3D12GraphicsCommandList* cmd, const Set& s,
+        int uavTableOverride = -1);
 
     // deferred descriptor writes collected while BuildSet() runs (the
     // heap does not exist yet); flushed by CommitHeap().
@@ -222,6 +240,7 @@ class Pipeline
     Extent m_flowExtent{};
     uint32_t m_flowScale = 2;
     uint32_t m_genCount = 1;
+    uint32_t m_activeGen = 1;   // frames this group asks for (<= m_genCount)
 
     ml::ComPtr<ID3D12DescriptorHeap> m_heap;    // SRV + UAV (shader-visible)
     ml::ComPtr<ID3D12DescriptorHeap> m_cpuHeap;  // non-shader-visible mirror (clears)
@@ -240,6 +259,16 @@ class Pipeline
     Beta0Ch m_beta0;
     Beta1Ch m_beta1;
     std::vector<PassCh> m_passes;
+
+    // Ring of descriptor slots for the external generate target: one slot
+    // per generated frame per frame in flight. A single slot would be
+    // rewritten while an earlier dispatch of the same list (or an in-flight
+    // list) still references it, so every generate dispatch would end up
+    // writing through the same view - the last target wins (duplicate
+    // frames, visible as judder as soon as more than one frame is generated).
+    static constexpr uint32_t kExtUavSlots = 16;
+    std::array<uint32_t, kExtUavSlots> m_extUav{};
+    uint32_t m_extUavCursor = 0;
 
     std::vector<std::unique_ptr<Tex>> m_pool; // every transient image
     std::vector<PendingWrite> m_pending;

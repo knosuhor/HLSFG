@@ -121,13 +121,23 @@ are what the sources could not tell us.
   `MotionVectors`, `FPS.Latency`) are **absent** on this surface: phase 1
   consumes `DLSSG.HUDLess` (fallback `DLSSG.Backbuffer`), not
   `Color.HUDLess`.
-- **Burst mode**: one Evaluate per real frame carries every output of the
-  frame group at once. `DLSSG.MultiFrameIndex` is readable only through the
-  generic `void*` getter (the typed integer Get fails); in burst mode its
-  value is 0, so 0/absent means "fill all outputs". Per-slot mode (index
-  1..N, one Evaluate per presented slot, `OutputReal` on slot 1 and
-  `OutputInterpolated` on the rest) is what FlipMeter-style callers use; the
-  Blend backend keeps both paths behind a `burst` flag (`src/backends.cpp`).
+- **Group shape**: one Evaluate per real frame carries the whole group.
+  CORRECTION 2026-11-27 (measured on both hosts, current dll):
+  `DLSSG.MultiFrameIndex` and `DLSSG.MultiFrameCount` ARE present and read
+  as 1 - through the **typed** getters. The `void*` getter fails on them
+  (they are stored as scalars), which is what the earlier "0/absent" note
+  measured, and it made a per-slot host look like a burst host. With
+  `MultiFrameCount == 1` there is one target, so the call still owns the
+  whole group; per-slot multi frame (count > 1, index 1..N, one target per
+  call, phase `i/(N+1)`) is what ANR's replay harness and OptiScaler's
+  FlipMeter use and is NOT implemented yet - a `count > 1` call keeps the
+  blend fallback instead of duplicating one 0.5 frame into every slot.
+- **Optional UI inputs**: `DLSSG.UI` / `DLSSG.UIAlpha` never arrive on the
+  D3D12 path. Measured: OptiScaler forwards them only on its Vulkan paths
+  (`framegen/nvngx/Nvngx_FG.cpp` tracked images) and its own DLSS-G input
+  set for a D3D12 game carries only Depth, Velocity and HudlessColor
+  (`type: UIColor` = 0 occurrences in a full session log). Composite modes
+  2/3/4 are therefore dormant, not broken.
 - Resource states work with the same assumptions OptiScaler's own FFX
   provider makes for these parameters: backbuffer = compute read, HUD-less
   = copy dest, outputs = unordered access. The Blend backend's transition

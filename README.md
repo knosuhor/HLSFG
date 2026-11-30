@@ -9,9 +9,11 @@ to FG providers, with game-agnostic HUD handling layered on top.
 The project goal is explicitly **not** single-game tuning: HLSFG should
 work wherever other OptiScaler nvngx replacements (FSR3, ANR) work.
 
-Status: end-to-end multi-frame generation validated in real Streamline 2
-titles (Cyberpunk 2077, Control). See `docs/CONTRACT.md` for the measured
-contract.
+Status: end-to-end generation validated in real Streamline 2 titles
+(Cyberpunk 2077, Control) at 2x, which is the only cadence the measured
+host contract hands over today (one `OutputInterpolated` per Evaluate, no
+`MultiFrameIndex`; see the limitations). See `docs/CONTRACT.md` for the
+measured contract.
 
 ## What it does
 
@@ -32,9 +34,13 @@ contract.
   readback probes, no byte re-interpretation.
 - **HUD recomposition, five modes** (picked per frame in guide priority
   order: UI tags first, then hudless delta, then temporal):
-  - *hudless delta* (default): with a tagged HUD-less capture the UI layer
-    is `(backbuffer - hudless)`, detected per frame with a threshold and
-    layered onto generated frames.
+  - *hudless delta* (default): with a tagged HUD-less capture the UI
+    coverage is `|backbuffer - hudless|` (dilated by one texel); covered
+    pixels are taken from the real frame, i.e.
+    `out = lerp(interp, backbuffer, mask)`. Never an additive layer: the
+    delta carries `-UI.alpha * hudless`, so adding it would leave the
+    scene's motion difference inside the HUD and strobe on every second
+    presented slot.
   - *UI Color and Alpha* (`DLSSG.UI`): exact recomposition with the
     Streamline blending formula `out = UI.rgb + (1 - UI.a) * interp`.
   - *UI Alpha* (`DLSSG.UIAlpha`, preferred by the guide when both UI
@@ -46,9 +52,11 @@ contract.
     pinned to the current real frame instead of being interpolated. Being a
     per-pixel threshold without temporal state it can judder in low-contrast
     motion; it is opt-in (`TemporalUi`).
-- **Input preview**: the tab can write a raw input (HUDLess, UI Alpha,
-  UI Color and Alpha) straight to both FG outputs for live inspection of
-  what the host delivers.
+- **Input preview**: the tab can write a diagnostic straight to both FG
+  outputs - the raw tagged HUDLess capture, or "Detected UI", the pixels the
+  composite takes from the real frame on black. The
+  raw `DLSSG.UI` / `UIAlpha` tags are not previewable: OptiScaler forwards
+  them only on its Vulkan path, so they never arrive on D3D12.
 - **Plugin tab** in the OptiScaler menu: flow scale (pinned or tracking
   the FrameGen multiplier), UI recomposition toggle, temporal mask
   toggle, input preview, log toggle, persisted in `[Plugin.HLSFG]`.
@@ -118,11 +126,28 @@ docs/PHASES.md         historical phase roadmap
   a UI layer). OptiScaler's own `FGDisableHudless` converges to the same
   state: nulling the tag gives the identical pipeline.
 - `DLSSG.UI` / `UIAlpha` are consumed for exact UI recomposition when a
-  host tags them (modes 2/3/4); no SL2 host measured so far provides
-  them, so the paths are exercised only when a tag actually arrives.
+  host tags them (modes 2/3/4). Measured: OptiScaler forwards them only on
+  its Vulkan paths and its D3D12 DLSS-G input set for a real game carries
+  only depth, velocity and hudless, so on D3D12 these modes stay dormant.
+  The coverage mask the hudless path uses is inspectable via the tab's
+  "Detected UI" preview (the UI pixels, everything else black).
 - Subrect (`*SubrectBaseX/Y`, `*SubrectWidth/Height`) parameters are
   logged when present but not handled yet; titles presenting via
   subrects fall back to whole-frame paths.
+- **Multi frame is opt-in and 2x is the default**: the provider reports
+  `DLSSG.MultiFrameCountMax` = 1, so the FrameGen tab offers 2x. Per-slot
+  multi frame up to 6x is implemented (one call per generated frame at phase
+  `i/(N+1)`) and is now confirmed clean from x2 to x6 on a real host
+  (user-verified 2026-12-01) - the judder that used to appear above x2 was a
+  composite descriptor-ring depth bug, fixed. It stays behind the ini key
+  `ReportedMaxFrames` (1..5) because it is the least tested path and it is
+  also what enables Streamline's Dynamic MFG, which changes the frame count
+  every few frames - workable now (the graph grows instead of rebuilding),
+  still the thinnest ice.
+- Moving UI (counters, markers, animated bars) is shown from the current
+  real frame inside a generated slot, so it steps at the real-frame rate
+  against an interpolated world until a temporal UI mask with state
+  exists (backlog 1).
 - The temporal UI mask is experimental and disabled by default (see above).
 - Vulkan surface is phase 2.
 
